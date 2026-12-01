@@ -10,7 +10,7 @@ The [player options page for this game](../player-options) contains all the opti
 
 ## What does randomization do to this game?
 
-Most item pickups in the game will result in a radomized item being awarded instead. The player will still progress through the story and game areas as in the vanilla version.
+Most item pickups in the game will result in a randomized item being awarded instead. The player will still progress through the story and game areas as in the vanilla version.
 
 ## What is the goal of MGS: Masala Garden Salad?
 
@@ -37,7 +37,7 @@ In Metal Gear Solid, item pickups respawn infinitely. It would be possible for a
 
 ## Why can't I find this location check?
 
-In Metal Gear Solid, certain item pickups will only spawn if the player doesn't already have that item. If you have received the item from another location check, then it is possible you won't be able to collect that item's location check. These locations are 'missable'. For example, the Mine Detector pickup will only spawn if the player does not have a Mine Detector in their inventory. If a player receives a Mine Detector before they get to the region with the Mine Detector pickup, then the pickup will not spawn and the player will be unable to check the Mine Detector location. To prevent softlocking, the Archipelago randomizer will only ever fill 'missable' locations with filler items. All progression items will be found at locations which always spawn.
+Be sure to follow along with Universal Tracker, or the Poptracker pack when it is finished.
 
 ## How do I defeat Psycho Mantis?
 
