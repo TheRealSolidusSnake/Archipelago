@@ -49,16 +49,17 @@ def cmd_check_goal(self: "BizHawkClientCommandProcessor") -> None:
     assert isinstance(ctx, BizHawkClientContext)
     client = ctx.client_handler
     assert isinstance(client, MetalGearSolidClient)
-    if client.run_goal:
+    if ctx.slot_data is not None:
+        count, _ = client.goal_progress(ctx)
         match client.run_goal:
             case 0:
                 logger.info('Run Goal: Game Completion')
             case 1:
                 logger.info('Run Goal: Boss Blitz')
-                logger.info(f"Defeated {client.save_state['dogtag_counter']} of {client.boss_goal} bosses.")
+                logger.info(f"Defeated {count} of {client.boss_goal} bosses.")
             case 2:
                 logger.info('Run Goal: Dogtag Collection')
-                logger.info(f"Collected {client.save_state['dogtag_counter']} of {client.dogtag_goal} dogtags.")
+                logger.info(f"Collected {count} of {client.dogtag_goal} dogtags.")
             case _:
                 logger.info(f'[MGS: Masala Garden Salad] Error checking goal: {client.run_goal}')
     else:
@@ -597,23 +598,34 @@ class MetalGearSolidClient(BizHawkClient):
         self.save_state['time_bomb_trap_scan_counter'] = received_count
         return found_trap
 
-    async def check_received_victory(self, ctx: "BizHawkClientContext") -> None:
-        """Report Game Completion as soon as the server sends the Victory item.
-        """
-        if self.run_goal != 0 or ctx.finished_game:
+    def goal_progress(self, ctx: "BizHawkClientContext") -> tuple[int, int]:
+        match self.run_goal:
+            case 0:
+                target, required = 'Victory', 1
+            case 1:
+                target, required = 'Boss Dogtag', self.boss_goal
+            case 2:
+                target, required = 'Dogtag', self.dogtag_goal
+            case _:
+                return 0, 1
+
+        count = sum(
+            ctx.item_names.lookup_in_game(code=item.item, game_name='MGS: Masala Garden Salad') == target
+            for item in ctx.items_received
+        )
+        return count, required
+
+    async def check_received_goal(self, ctx: "BizHawkClientContext") -> None:
+        if ctx.finished_game:
             return
 
-        for item in ctx.items_received:
-            local_item_name = ctx.item_names.lookup_in_game(
-                code=item.item, game_name='MGS: Masala Garden Salad'
-            )
-            if local_item_name == 'Victory':
-                await ctx.send_msgs([{
-                    "cmd": "StatusUpdate",
-                    "status": ClientStatus.CLIENT_GOAL
-                }])
-                ctx.finished_game = True
-                return
+        count, required = self.goal_progress(ctx)
+        if count >= required:
+            await ctx.send_msgs([{
+                "cmd": "StatusUpdate",
+                "status": ClientStatus.CLIENT_GOAL
+            }])
+            ctx.finished_game = True
 
     def missable_location_has_been_sent(self, item_name: str) -> bool:
         location_counter_name = self.HOLD_MISSABLE_ITEMS.get(item_name)
@@ -1374,7 +1386,6 @@ class MetalGearSolidClient(BizHawkClient):
             'chaff_grenade_counter': 0,
             'has_psg1': True,
             'psg1_counter': 0,
-            'dogtag_counter': 0,
             'boss_defeat_counter': 0,
             'cbox_a_location_counter': 1,
             'cbox_a_max_location_counter': 1,
@@ -2228,7 +2239,10 @@ class MetalGearSolidClient(BizHawkClient):
         return has_state_changed
 
     async def validate_rom(self, ctx: "BizHawkClientContext") -> bool:
-        memory_size = await bizhawk.get_memory_size(ctx.bizhawk_ctx, 'MainRAM')
+        try:
+            memory_size = await bizhawk.get_memory_size(ctx.bizhawk_ctx, 'MainRAM')
+        except bizhawk.RequestFailedError:
+            return False
         if memory_size >= RAM.psx_MainRAM_memorysize:
             # mgs_identifier_ram_address: int = 0x010724
             # 4D475300 = MGS.
@@ -2244,6 +2258,7 @@ class MetalGearSolidClient(BizHawkClient):
                 logger.info('No valid ROM found')
                 return False  # Not able to get a response, say no for now
             
+        ctx.watcher_timeout = 0.05
         ctx.game = self.game
         ctx.items_handling = 0b111
         ctx.want_slot_data = True
@@ -2256,19 +2271,28 @@ class MetalGearSolidClient(BizHawkClient):
 
         return True
 
+    _waiting_for_bizhawk = False
+
     async def game_watcher(self, ctx: "BizHawkClientContext") -> None:
 
         # Don't run game_watcher if not connected to an archipelago server
         if ctx.server is None or ctx.server.socket.closed or ctx.slot_data is None or ctx.auth is None:
             return
 
+        try:
+            await self._poll_game(ctx)
+        except bizhawk.RequestFailedError as exc:
+            # Let the BizHawk connection loop reconnect before polling again.
+            if not self._waiting_for_bizhawk:
+                logger.warning("MGS: Waiting for BizHawk to respond (%s).", exc)
+                self._waiting_for_bizhawk = True
+
+    async def _poll_game(self, ctx: "BizHawkClientContext") -> None:
         await self.sync_boss_event_storage(ctx)
 
-        # Goal completion is from receiving the locked Victory item. 
-		# It didn't seem to want to pop before, so let's "force it" the same way
-		# we do in RE3 basically
-        await self.check_received_victory(ctx)
-        
+        # Check the full AP history even while inventory delivery is locked.
+        await self.check_received_goal(ctx)
+
         # === HANDLE RAM READING === #
         reads_dict = {
             'cbox_a_held': (RAM.cbox_a_count_address, 2, 'MainRAM'),
@@ -2358,15 +2382,16 @@ class MetalGearSolidClient(BizHawkClient):
 
         # Convert RAM readings into decimal numbers and store them in a dictionary
         reads_tuple = [value for value in reads_dict.values()]
-        reads = await bizhawk.read(ctx.bizhawk_ctx, reads_tuple)
+        reads_tuple.append((RAM.cutscene_text_address_primary, 12, 'MainRAM'))
+        *reads, current_cutscene_bytes = await bizhawk.read(ctx.bizhawk_ctx, reads_tuple)
+        if self._waiting_for_bizhawk:
+            logger.info("MGS: BizHawk connection restored.")
+            self._waiting_for_bizhawk = False
         # convert all the bytes into a decimal number
         reads = [int.from_bytes(reads[i], byteorder='little') for i,_ in enumerate(reads)]
         # create a dictionary where the keys from reads_dict will now pair with a decimal value
         read_values: dict[str, Any] = dict(zip(reads_dict.keys(), reads))
 
-        # Another RAM read, but cutscene bytes can't be converted to a decimal so adding it to reads_dict causes problems
-        # The additional read doesn't seem to impact performance from my testing
-        current_cutscene_bytes = (await bizhawk.read(ctx.bizhawk_ctx, [(RAM.cutscene_text_address_primary, 12, 'MainRAM')]))[0]
         try:
             current_cutscene_text = current_cutscene_bytes.decode()
         except UnicodeDecodeError:
@@ -3097,30 +3122,9 @@ class MetalGearSolidClient(BizHawkClient):
                         # trap-arm check. The normal receive cursor still advances
                         # here so the rest of the AP item stream stays in order.
                         pass
-                    case 'Dogtag':
-                        self.save_state['dogtag_counter'] += 1
-                        if self.save_state['dogtag_counter'] == self.dogtag_goal and self.run_goal == 2: # option 2 is dogtag collection
-                            await ctx.send_msgs([{
-                                "cmd": "StatusUpdate",
-                                "status": ClientStatus.CLIENT_GOAL
-                            }])
-                            ctx.finished_game = True
-                    case 'Boss Dogtag':
-                        self.save_state['dogtag_counter'] += 1
-                        if self.save_state['dogtag_counter'] == self.boss_goal and self.run_goal == 1: # option 1 is boss blitz
-                            await ctx.send_msgs([{
-                                "cmd": "StatusUpdate",
-                                "status": ClientStatus.CLIENT_GOAL
-                            }])
-                            ctx.finished_game = True
-                    case 'Victory':
-                        # Basically force goal to send, since it was refusing sometimes
-                        if self.run_goal == 0 and not ctx.finished_game: # option 0 is game completion
-                            await ctx.send_msgs([{
-                                "cmd": "StatusUpdate",
-                                "status": ClientStatus.CLIENT_GOAL
-                            }])
-                            ctx.finished_game = True
+                    case 'Dogtag' | 'Boss Dogtag' | 'Victory':
+                        # Already handled by check_received_goal.
+                        pass
                     case _:
                         logger.debug(f'[MGS: Masala Garden Salad - DEBUG] No item handler for item named \'{local_item_name}\'')
 
